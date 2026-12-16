@@ -65,6 +65,7 @@ class SourceClient:
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(20, connect=5),
             follow_redirects=True,
+            limits=httpx.Limits(max_keepalive_connections=0),
             headers={"User-Agent": "pokemon-go-mcp/0.1.0"},
         )
         self._validators: dict[str, dict[str, str]] = {name: {} for name in SOURCES}
