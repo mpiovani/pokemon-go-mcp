@@ -7,8 +7,6 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from jsonschema import Draft202012Validator
-from mcp.server.subscriptions import InMemorySubscriptionBus
-from mcp.shared.subscriptions import ResourceUpdated
 from pydantic import ValidationError
 
 from pokemon_go_mcp import __version__
@@ -28,6 +26,7 @@ from pokemon_go_mcp.server import (
     _event_id,
     _ranked,
     _refresh_and_publish_catalog,
+    build_app,
     build_server,
 )
 from pokemon_go_mcp.sources import SnapshotStore, SourceClient
@@ -56,8 +55,7 @@ async def test_bearer_token_verifier_accepts_only_configured_token():
 
 @pytest.mark.asyncio
 async def test_health_route_requires_configured_bearer_token():
-    server = build_server(settings=Settings(bearer_token="secret"))
-    app = server.http_app()
+    app = build_app(settings=Settings(bearer_token="secret"))
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -69,8 +67,7 @@ async def test_health_route_requires_configured_bearer_token():
             await client.get("/health", headers={"Authorization": "Bearer secret"})
         ).status_code == 200
 
-    public_server = build_server(settings=Settings())
-    public_app = public_server.http_app()
+    public_app = build_app(settings=Settings())
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=public_app), base_url="http://test"
     ) as client:
@@ -170,7 +167,6 @@ async def test_mcp_tool_inventory_and_output_schemas():
     server = build_server(source_client=source)
     tools = await server.list_tools()
     assert server.version == __version__
-    assert "subscriptions/listen" in server._mcp_server._request_handlers
     capabilities = server._mcp_server.get_capabilities(protocol_version="2026-07-28")
     assert capabilities.resources is not None and capabilities.resources.subscribe
     assert len(tools) == 14
@@ -293,8 +289,12 @@ async def test_local_source_fixtures_validate_and_preserve_categories():
 async def test_refresh_failure_keeps_last_known_good():
     store = SnapshotStore()
     events = []
-    event_bus = InMemorySubscriptionBus()
-    event_bus.subscribe(events.append)
+
+    class Notifier:
+        async def notify_resource_updated(self, uri):
+            events.append(uri)
+
+    notifier = Notifier()
 
     class Healthy:
         async def load_snapshot(self):
@@ -305,11 +305,11 @@ async def test_refresh_failure_keeps_last_known_good():
             raise ValueError("invalid upstream data")
 
     healthy = Healthy()
-    assert await _refresh_and_publish_catalog(store, healthy, event_bus)
-    assert events == [ResourceUpdated(uri=CATALOG_RESOURCE_URI)]
+    assert await _refresh_and_publish_catalog(store, healthy, notifier)
+    assert events == [CATALOG_RESOURCE_URI]
     original = store.snapshot
-    assert not await _refresh_and_publish_catalog(store, Broken(), event_bus)
+    assert not await _refresh_and_publish_catalog(store, Broken(), notifier)
     assert store.snapshot is original
-    assert events == [ResourceUpdated(uri=CATALOG_RESOURCE_URI)]
+    assert events == [CATALOG_RESOURCE_URI]
     assert store.last_refresh_error == "ValueError"
     assert store.last_refresh_attempt is not None

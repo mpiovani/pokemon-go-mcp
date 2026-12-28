@@ -10,11 +10,10 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, Literal
 
+import uvicorn
+from fastapi import FastAPI
 from fastmcp import FastMCP
 from fastmcp.server.auth import AccessToken, TokenVerifier
-from mcp.server.subscriptions import InMemorySubscriptionBus, ListenHandler
-from mcp.shared.subscriptions import ResourceUpdated
-from mcp.types import SubscriptionsListenRequestParams
 from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -79,11 +78,11 @@ class _BearerTokenVerifier(TokenVerifier):
 
 
 async def _refresh_and_publish_catalog(
-    store: SnapshotStore, source_client: SourceClient, event_bus: InMemorySubscriptionBus
+    store: SnapshotStore, source_client: SourceClient, mcp: FastMCP
 ) -> bool:
     refreshed = await store.refresh(source_client)
     if refreshed:
-        await event_bus.publish(ResourceUpdated(uri=CATALOG_RESOURCE_URI))
+        await mcp.notify_resource_updated(CATALOG_RESOURCE_URI)
     return refreshed
 
 
@@ -234,27 +233,26 @@ def _paginate_result(items: list[Any], offset: int, limit: int, model: Any) -> A
     return model.model_validate(page(items, offset, limit))
 
 
-def build_server(
+def build_app(
     settings: Settings | None = None,
     store: SnapshotStore | None = None,
     source_client: SourceClient | None = None,
-) -> FastMCP:
+) -> FastAPI:
     settings = settings or Settings.from_env()
     store = store or SnapshotStore()
     store.stale_after_seconds = settings.refresh_seconds * 2
     source_client = source_client or SourceClient()
-    event_bus = InMemorySubscriptionBus()
 
     @asynccontextmanager
     async def lifespan(_server: FastMCP):
         task: asyncio.Task[None] | None = None
         try:
-            await _refresh_and_publish_catalog(store, source_client, event_bus)
+            await _refresh_and_publish_catalog(store, source_client, _server)
 
             async def refresh_loop() -> None:
                 while True:
                     await asyncio.sleep(settings.refresh_seconds)
-                    await _refresh_and_publish_catalog(store, source_client, event_bus)
+                    await _refresh_and_publish_catalog(store, source_client, _server)
 
             task = asyncio.create_task(refresh_loop(), name="dataset-refresh")
             yield {"snapshot_store": store}
@@ -265,12 +263,9 @@ def build_server(
             await source_client.close()
 
     auth = _BearerTokenVerifier(settings.bearer_token) if settings.bearer_token else None
-    mcp = FastMCP("Pokemon GO Data", version=__version__, auth=auth, lifespan=lifespan)
-    mcp._mcp_server.add_request_handler(
-        "subscriptions/listen",
-        SubscriptionsListenRequestParams,
-        ListenHandler(event_bus),
-    )
+    app = FastAPI(title="Pokemon GO Data", version=__version__, openapi_url=None)
+    mcp = app.mcp("/mcp", auth=auth, lifespan=lifespan, mask_error_details=False)
+    app.state.mcp = mcp
 
     @mcp.prompt(
         name="daily_report",
@@ -332,7 +327,7 @@ def build_server(
             stale=(age_seconds is not None and age_seconds >= store.stale_after_seconds),
         )
 
-    @mcp.custom_route("/health", methods=["GET"])
+    @app.get("/health")
     async def health(_request: Request) -> JSONResponse:
         if settings.bearer_token and not _valid_bearer_header(
             _request.headers.get("authorization", ""), settings.bearer_token
@@ -669,7 +664,16 @@ def build_server(
             pokemon=pokemon, raids=raids, eggs=eggs, research=research, events=events, rocket=rocket
         )
 
-    return mcp
+    return app
+
+
+def build_server(
+    settings: Settings | None = None,
+    store: SnapshotStore | None = None,
+    source_client: SourceClient | None = None,
+) -> FastMCP:
+    """Return the MCP component for in-process callers."""
+    return build_app(settings, store, source_client).state.mcp
 
 
 def _egg_groups(snapshot: Snapshot) -> dict[str, list[Any]]:
@@ -682,7 +686,12 @@ def _egg_groups(snapshot: Snapshot) -> dict[str, list[Any]]:
 def main() -> None:
     settings = Settings.from_env()
     logging.basicConfig(level=settings.log_level)
-    build_server(settings).run(transport="streamable-http", host=settings.host, port=settings.port)
+    uvicorn.run(
+        build_app(settings),
+        host=settings.host,
+        port=settings.port,
+        log_level=settings.log_level.lower(),
+    )
 
 
 if __name__ == "__main__":
